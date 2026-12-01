@@ -546,15 +546,18 @@ async function lookupIsbn(raw) {
   let info = null;
   try { info = (await googleBooks('isbn:' + isbn))[0] || null; } catch (e) { }
   if (!info) { try { info = await openLibrary(isbn); } catch (e) { } }
+  if (!info) { try { info = (await openLibrarySearch('isbn:' + isbn))[0] || null; } catch (e) { } }
   loading(false);
   if (!info) toast('İnternette bulunamadı — bilgileri gir');
+  else if (!info.coverUrl) info.coverUrl = `https://covers.openlibrary.org/b/isbn/${isbn}-M.jpg?default=false`;
   bookForm(null, Object.assign({}, info || {}, { isbn }));
 }
 async function searchTitle(q) {
   q = (q || '').trim(); if (!q) return;
   loading(true);
   let res = [];
-  try { res = await googleBooks(q); } catch (e) { toast('Arama yapılamadı, internet bağlantısını kontrol et'); }
+  try { res = await googleBooks(q); } catch (e) { }
+  if (!res.length) { try { res = await openLibrarySearch(q); } catch (e) { toast('Arama yapılamadı, internet bağlantısını kontrol et'); } }
   loading(false);
   S._res = res;
   const manual = `<button class="btn ghost full" style="margin-top:4px" onclick="bookForm(null,{title:S._q})">Listede yok, elle gir</button>`;
@@ -580,6 +583,16 @@ async function googleBooks(q) {
       coverUrl: img.replace('http://', 'https://').replace('&edge=curl', '')
     };
   }).filter(x => x.title);
+}
+async function openLibrarySearch(q) {
+  const r = await fetch('https://openlibrary.org/search.json?limit=12&fields=title,subtitle,author_name,publisher,number_of_pages_median,isbn,cover_i,first_publish_year&q=' + encodeURIComponent(q));
+  if (!r.ok) throw new Error('Open Library ' + r.status);
+  const j = await r.json();
+  return (j.docs || []).map(d => ({
+    title: (d.title || '') + (d.subtitle ? ': ' + d.subtitle : ''), author: (d.author_name || []).join(', '), publisher: (d.publisher || [])[0] || '',
+    pages: d.number_of_pages_median ? String(d.number_of_pages_median) : '', isbn: ((d.isbn || []).find(x => x.length === 13) || (d.isbn || [])[0] || ''),
+    year: d.first_publish_year ? String(d.first_publish_year) : '', coverUrl: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : ''
+  })).filter(x => x.title);
 }
 async function openLibrary(isbn) {
   const r = await fetch(`https://openlibrary.org/api/books?bibkeys=ISBN:${isbn}&format=json&jscmd=data`);
