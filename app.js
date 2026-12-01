@@ -515,6 +515,7 @@ function openAdd() {
     <button class="addopt big" onclick="startScan()"><span class="i">▥</span><b>Barkodu okut</b><div class="muted">Kitabın arkasındaki ISBN barkodu</div></button>
     <button class="addopt" onclick="askIsbn()"><span class="i">#</span><b>ISBN yaz</b><div class="muted">Barkodun altındaki numara</div></button>
     <button class="addopt" onclick="askTitle()"><span class="i">⌕</span><b>Adıyla ara</b><div class="muted">İnternette bul</div></button>
+    <button class="addopt" style="grid-column:1/3" onclick="closeModal();startCoverOcr('')"><b>📷 Kapaktan tanı</b><div class="muted">Barkodu olmayan ya da bulunamayan kitaplar: kapağı çek, adını okuyup internette arasın</div></button>
     <button class="addopt" style="grid-column:1/3" onclick="bookForm(null,{})"><b>✍️ Elle gir</b><div class="muted">İnternette bulunmayan kitaplar için; kapağını fotoğraflayabilirsin</div></button>
   </div>`);
 }
@@ -524,6 +525,7 @@ function askIsbn(prefill) {
   setTimeout(() => $('isbnIn') && $('isbnIn').focus(), 120);
 }
 function askTitle() {
+  S.ocrMode = false;
   modal('Adıyla ara', `<label>Kitap adı (istersen yazarıyla)</label><input id="titleIn" type="search" placeholder="Küçük Prens Saint-Exupéry" onkeydown="if(event.key==='Enter')searchTitle($('titleIn').value)">
     <div class="btns"><button class="btn" onclick="searchTitle($('titleIn').value)">Ara</button></div><div id="results" style="margin-top:12px"></div>`);
   setTimeout(() => $('titleIn') && $('titleIn').focus(), 120);
@@ -548,8 +550,8 @@ async function lookupIsbn(raw) {
   if (!info) { try { info = await openLibrary(isbn); } catch (e) { } }
   if (!info) { try { info = (await openLibrarySearch('isbn:' + isbn))[0] || null; } catch (e) { } }
   loading(false);
-  if (!info) toast('İnternette bulunamadı — bilgileri gir');
-  else if (!info.coverUrl) info.coverUrl = `https://covers.openlibrary.org/b/isbn/${isbn}-M.jpg?default=false`;
+  if (!info) { isbnNotFound(isbn); return; }
+  if (!info.coverUrl) info.coverUrl = `https://covers.openlibrary.org/b/isbn/${isbn}-M.jpg?default=false`;
   bookForm(null, Object.assign({}, info || {}, { isbn }));
 }
 async function searchTitle(q) {
@@ -560,12 +562,13 @@ async function searchTitle(q) {
   if (!res.length) { try { res = await openLibrarySearch(q); } catch (e) { toast('Arama yapılamadı, internet bağlantısını kontrol et'); } }
   loading(false);
   S._res = res;
-  const manual = `<button class="btn ghost full" style="margin-top:4px" onclick="bookForm(null,{title:S._q})">Listede yok, elle gir</button>`;
+  const manual = `<button class="btn ghost full" style="margin-top:4px" onclick="bookForm(null,Object.assign({title:S._q},ocrExtra()))">Listede yok, elle gir</button>`;
   S._q = q;
   $('results').innerHTML = (res.length ? res.map((r, i) => `<button class="result" onclick="pickResult(${i})">${r.coverUrl ? `<img class="mini" src="${esc(r.coverUrl)}" alt="">` : `<div class="miniph" style="background:${color(r.title)}"></div>`}<div class="grow"><b>${esc(r.title)}</b><div class="muted">${esc(r.author)}${r.publisher ? ' · ' + esc(r.publisher) : ''}${r.year ? ' · ' + esc(r.year) : ''}</div></div></button>`).join('') : `<div class="muted" style="margin-bottom:8px">Sonuç bulunamadı.</div>`) + manual;
 }
+function ocrExtra() { return S.ocrMode ? Object.assign({ coverData: S.ocrCover }, S.ocrIsbn ? { isbn: S.ocrIsbn } : {}) : {}; }
 function pickResult(i) {
-  const r = S._res[i];
+  const r = Object.assign({}, S._res[i], ocrExtra());
   if (r.isbn) { const ex = S.data.books.find(b => b.isbn && isbn10to13(cleanIsbn(b.isbn)) === isbn10to13(cleanIsbn(r.isbn))); if (ex) { toast('Bu kitap zaten kütüphanede'); showBook(ex.id); return; } }
   bookForm(null, r);
 }
@@ -610,6 +613,7 @@ function bookForm(id, pre) {
   const b = id ? bookById(id) : null;
   const v = Object.assign({ title: '', author: '', publisher: '', pages: '', genre: '', age: '', location: '', isbn: '', notes: '', coverUrl: '' }, b || pre || {});
   S.form = { id: id || null, coverUrl: v.coverUrl, coverData: id ? (S.covers[id] || null) : null, coverChanged: false };
+  if (!id && pre && pre.coverData) { S.form.coverData = pre.coverData; S.form.coverChanged = true; }
   const curCover = S.form.coverData || v.coverUrl;
   const dp = S.data.settings.defaultPerson && personById(S.data.settings.defaultPerson) ? S.data.settings.defaultPerson : (S.data.people[0] || {}).id;
   const locs = [...new Set(S.data.books.map(x => x.location).filter(Boolean))];
@@ -679,6 +683,76 @@ function onCoverPicked(e) {
     S.form.coverData = url; S.form.coverChanged = true;
     if ($('fCover')) $('fCover').innerHTML = `<img class="cover" src="${url}" alt="">`;
   }).catch(() => toast('Fotoğraf okunamadı'));
+}
+
+/* ======================= kapaktan tanıma (OCR) ======================= */
+function isbnNotFound(isbn) {
+  modal('İnternette bulunamadı', `<div class="muted"><b>${esc(isbn)}</b> numaralı kitabı bulamadım. Kapağın fotoğrafını çek; üzerindeki adı okuyup kitabı adıyla arayayım.</div>
+    <div class="btns"><button class="btn" onclick="closeModal();startCoverOcr('${esc(isbn)}')">📷 Kapağı çek</button></div>
+    <div class="btns"><button class="btn ghost" onclick="bookForm(null,{isbn:'${esc(isbn)}'})">Elle gir</button></div>`);
+}
+function startCoverOcr(isbn) {
+  S.ocrIsbn = isbn || ''; S.ocrMode = true;
+  let inp = $('ocrInput');
+  if (!inp) {
+    inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.setAttribute('capture', 'environment');
+    inp.id = 'ocrInput'; inp.className = 'hidden'; inp.addEventListener('change', onOcrPicked); document.body.appendChild(inp);
+  }
+  inp.click();
+}
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve();
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'; s.onload = res; s.onerror = () => rej(new Error('Okuma modülü yüklenemedi')); document.head.appendChild(s); });
+}
+let OCR_WORKER = null, OCR_PROGRESS = () => { };
+async function ocrWorker() {
+  await loadTesseract();
+  if (!OCR_WORKER) OCR_WORKER = await Tesseract.createWorker(['tur', 'eng'], 1, { logger: m => OCR_PROGRESS(m) });
+  return OCR_WORKER;
+}
+function cleanOcr(t) { return String(t || '').replace(/[|_~=<>{}\[\]\\*#@^`"“”«»]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+function ocrCandidates(data) {
+  const seen = new Set();
+  return (data.lines || []).map(l => ({ t: cleanOcr(l.text), h: l.bbox ? l.bbox.y1 - l.bbox.y0 : 0, y: l.bbox ? l.bbox.y0 : 0, c: l.confidence }))
+    .filter(l => l.t.length >= 2 && l.c > 35 && /[A-Za-zÇĞİÖŞÜçğıöşü]{2}/.test(l.t))
+    .sort((a, b) => b.h - a.h)
+    .filter(l => { const k = trLower(l.t); if (seen.has(k)) return false; seen.add(k); return true; })
+    .slice(0, 10);
+}
+async function onOcrPicked(e) {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  modal('Kapak okunuyor', `<div class="row"><div id="ocrPrev" style="width:84px;flex:none"></div><div class="grow"><div id="ocrStatus"><b>Hazırlanıyor…</b></div><div class="muted" style="margin-top:6px">İlk seferde okuma modülü indirildiği için 10–20 saniye sürebilir; sonrakiler daha hızlı.</div></div></div>`);
+  let big;
+  try { S.ocrCover = await resizeToDataUrl(f, 420); big = await resizeToDataUrl(f, 1400); } catch (err) { toast('Fotoğraf okunamadı'); closeModal(); return; }
+  $('ocrPrev').innerHTML = `<img class="cover" src="${S.ocrCover}" alt="">`;
+  const st = t => { const el = $('ocrStatus'); if (el) el.innerHTML = `<b>${t}</b>`; };
+  OCR_PROGRESS = m => { if (m.status === 'recognizing text') st('Yazılar okunuyor… %' + Math.round(m.progress * 100)); else if (/traineddata/.test(m.status)) st('Dil verisi indiriliyor…'); };
+  let cands = [];
+  try { const w = await ocrWorker(); const { data } = await w.recognize(big); cands = ocrCandidates(data); }
+  catch (err) { toast('Kapak okunamadı: ' + (err.message || err)); }
+  showOcrResults(cands);
+}
+function showOcrResults(cands) {
+  S.ocrLines = cands.map(c => c.t);
+  // ilk seçim: en büyük yazı + ona yakın boyuttaki satırlar (başlık iki satır olabilir), yukarıdan aşağı sırayla
+  const top = cands[0] ? cands[0].h : 0;
+  S.ocrSel = cands.map((c, i) => ({ c, i })).filter(x => x.c.h >= top * 0.75).slice(0, 3).sort((a, b) => a.c.y - b.c.y).map(x => x.i);
+  modal('Kapaktan tanı', `<div class="row" style="align-items:flex-start"><div style="width:64px;flex:none"><img class="cover" src="${S.ocrCover}" alt=""></div>
+      <div class="grow muted">${cands.length ? 'Kapakta bunları okudum. Kitabın <b>adına</b> (ve istersen yazarına) dokun, sonuçlardan doğru olanı seç.' : 'Kapaktaki yazıyı okuyamadım. Kitabın adını yazıp arayabilirsin.'}</div></div>
+    <div class="seg" id="ocrChips" style="margin-top:10px">${S.ocrLines.map((t, i) => `<button type="button" class="chip ${S.ocrSel.includes(i) ? 'on' : ''}" onclick="toggleOcr(${i})">${esc(t)}</button>`).join('')}</div>
+    <label>Aranacak</label><input id="ocrQ" type="search" value="${esc(S.ocrSel.map(i => S.ocrLines[i]).join(' '))}" onkeydown="if(event.key==='Enter')searchTitle($('ocrQ').value)">
+    <div class="btns"><button class="btn" onclick="searchTitle($('ocrQ').value)">Ara</button></div>
+    <div id="results" style="margin-top:12px"></div>`);
+  S.ocrMode = true;
+  if (S.ocrSel.length) searchTitle($('ocrQ').value);
+  else setTimeout(() => $('ocrQ') && $('ocrQ').focus(), 120);
+}
+function toggleOcr(i) {
+  S.ocrSel = S.ocrSel.includes(i) ? S.ocrSel.filter(x => x !== i) : S.ocrSel.concat(i);
+  [...$('ocrChips').children].forEach((c, k) => c.classList.toggle('on', S.ocrSel.includes(k)));
+  $('ocrQ').value = S.ocrSel.map(k => S.ocrLines[k]).join(' ');
+  clearTimeout(toggleOcr.t); toggleOcr.t = setTimeout(() => { if ($('ocrQ').value.trim()) searchTitle($('ocrQ').value); }, 700);
 }
 
 /* ======================= barkod okuma ======================= */
