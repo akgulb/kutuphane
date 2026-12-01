@@ -525,7 +525,7 @@ function askIsbn(prefill) {
   setTimeout(() => $('isbnIn') && $('isbnIn').focus(), 120);
 }
 function askTitle() {
-  S.ocrMode = false;
+  S.ocrMode = false; S.ocrEdit = '';
   modal('Adıyla ara', `<label>Kitap adı (istersen yazarıyla)</label><input id="titleIn" type="search" placeholder="Küçük Prens Saint-Exupéry" onkeydown="if(event.key==='Enter')searchTitle($('titleIn').value)">
     <div class="btns"><button class="btn" onclick="searchTitle($('titleIn').value)">Ara</button></div><div id="results" style="margin-top:12px"></div>`);
   setTimeout(() => $('titleIn') && $('titleIn').focus(), 120);
@@ -562,16 +562,19 @@ async function searchTitle(q) {
   if (!res.length) { try { res = await openLibrarySearch(q); } catch (e) { toast('Arama yapılamadı, internet bağlantısını kontrol et'); } }
   loading(false);
   S._res = res;
-  const manual = `<button class="btn ghost full" style="margin-top:4px" onclick="bookForm(null,Object.assign({title:S._q},ocrExtra()))">Listede yok, elle gir</button>`;
+  const manual = `<button class="btn ghost full" style="margin-top:4px" onclick="ocrManual()">Listede yok, elle gir</button>`;
   S._q = q;
   $('results').innerHTML = (res.length ? res.map((r, i) => `<button class="result" onclick="pickResult(${i})">${r.coverUrl ? `<img class="mini" src="${esc(r.coverUrl)}" alt="">` : `<div class="miniph" style="background:${color(r.title)}"></div>`}<div class="grow"><b>${esc(r.title)}</b><div class="muted">${esc(r.author)}${r.publisher ? ' · ' + esc(r.publisher) : ''}${r.year ? ' · ' + esc(r.year) : ''}</div></div></button>`).join('') : `<div class="muted" style="margin-bottom:8px">Sonuç bulunamadı.</div>`) + manual;
 }
 function ocrExtra() { return S.ocrMode ? Object.assign({ coverData: S.ocrCover }, S.ocrIsbn ? { isbn: S.ocrIsbn } : {}) : {}; }
 function pickResult(i) {
   const r = Object.assign({}, S._res[i], ocrExtra());
-  if (r.isbn) { const ex = S.data.books.find(b => b.isbn && isbn10to13(cleanIsbn(b.isbn)) === isbn10to13(cleanIsbn(r.isbn))); if (ex) { toast('Bu kitap zaten kütüphanede'); showBook(ex.id); return; } }
-  bookForm(null, r);
+  const editId = S.ocrMode && S.ocrEdit ? S.ocrEdit : null;
+  if (editId) { const eb = bookById(editId); if (eb && eb.isbn) r.isbn = eb.isbn; }
+  if (r.isbn) { const ex = S.data.books.find(b => b.id !== editId && b.isbn && isbn10to13(cleanIsbn(b.isbn)) === isbn10to13(cleanIsbn(r.isbn))); if (ex) { toast('Bu kitap zaten kütüphanede'); showBook(ex.id); return; } }
+  bookForm(editId, r);
 }
+function ocrManual() { if (S.ocrMode && S.ocrEdit) bookForm(S.ocrEdit, ocrExtra()); else bookForm(null, Object.assign({ title: S._q }, ocrExtra())); }
 async function googleBooks(q) {
   const r = await fetch('https://www.googleapis.com/books/v1/volumes?maxResults=12&q=' + encodeURIComponent(q));
   if (!r.ok) throw new Error('Google Books ' + r.status);
@@ -611,16 +614,17 @@ async function openLibrary(isbn) {
 
 function bookForm(id, pre) {
   const b = id ? bookById(id) : null;
-  const v = Object.assign({ title: '', author: '', publisher: '', pages: '', genre: '', age: '', location: '', isbn: '', notes: '', coverUrl: '' }, b || pre || {});
+  const preClean = Object.fromEntries(Object.entries(pre || {}).filter(([k, x]) => x !== '' && x != null));
+  const v = Object.assign({ title: '', author: '', publisher: '', pages: '', genre: '', age: '', location: '', isbn: '', notes: '', coverUrl: '' }, b || {}, preClean);
   S.form = { id: id || null, coverUrl: v.coverUrl, coverData: id ? (S.covers[id] || null) : null, coverChanged: false };
-  if (!id && pre && pre.coverData) { S.form.coverData = pre.coverData; S.form.coverChanged = true; }
+  if (pre && pre.coverData) { S.form.coverData = pre.coverData; S.form.coverChanged = true; }
   const curCover = S.form.coverData || v.coverUrl;
   const dp = S.data.settings.defaultPerson && personById(S.data.settings.defaultPerson) ? S.data.settings.defaultPerson : (S.data.people[0] || {}).id;
   const locs = [...new Set(S.data.books.map(x => x.location).filter(Boolean))];
   modal(id ? 'Bilgileri düzenle' : 'Yeni kitap', `
     <div class="row" style="align-items:flex-start"><div id="fCover" style="width:84px;flex:none">${curCover ? `<img class="cover" src="${esc(curCover)}" alt="">` : `<div class="ph" style="background:${color(v.title || 'Kapak')}">${esc(v.title || 'Kapak yok')}</div>`}</div>
       <div class="grow"><button class="btn sec sm full" onclick="$('coverInput').click()">📷 Kapağı fotoğrafla</button>
-      <div class="muted" style="margin-top:6px">${v.coverUrl ? 'Kapak internetten geldi. Farklıysa kendi fotoğrafını çek.' : 'Kapak bulunamadıysa fotoğrafını çekebilirsin.'}</div></div></div>
+      ${id ? `<button class="btn sm full" style="margin-top:8px" onclick="closeModal();startCoverOcr('','${id}')">🔎 Kapaktan tanı, bilgileri doldur</button>` : `<div class="muted" style="margin-top:6px">${v.coverUrl ? 'Kapak internetten geldi. Farklıysa kendi fotoğrafını çek.' : 'Kapak bulunamadıysa fotoğrafını çekebilirsin.'}</div>`}</div></div>
     <label>Kitap adı *</label><input id="fTitle" value="${esc(v.title)}">
     <label>Yazar</label><input id="fAuthor" value="${esc(v.author)}">
     <div class="row"><div class="grow"><label>Yayınevi</label><input id="fPub" value="${esc(v.publisher)}"></div><div style="width:92px"><label>Sayfa</label><input id="fPages" inputmode="numeric" value="${esc(v.pages)}"></div></div>
@@ -691,8 +695,8 @@ function isbnNotFound(isbn) {
     <div class="btns"><button class="btn" onclick="closeModal();startCoverOcr('${esc(isbn)}')">📷 Kapağı çek</button></div>
     <div class="btns"><button class="btn ghost" onclick="bookForm(null,{isbn:'${esc(isbn)}'})">Elle gir</button></div>`);
 }
-function startCoverOcr(isbn) {
-  S.ocrIsbn = isbn || ''; S.ocrMode = true;
+function startCoverOcr(isbn, editId) {
+  S.ocrIsbn = isbn || ''; S.ocrMode = true; S.ocrEdit = editId || '';
   let inp = $('ocrInput');
   if (!inp) {
     inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.setAttribute('capture', 'environment');
