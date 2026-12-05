@@ -310,6 +310,10 @@ function viewSettings() {
     <div class="card"><div class="h2">Excel</div><div class="muted">Kitaplar, okumalar ve teslim kayıtları ayrı sayfalar halinde.</div>
       <div class="btns"><button class="btn sec" onclick="exportExcel()">⬇️ Excel'e aktar</button></div></div>
 
+    <div class="card"><div class="h2">Google Books anahtarı</div><div class="muted">Kitap aramaları için kendi ücretsiz anahtarın (günde 1.000 arama). Girilmezse ortak kota kullanılır ve sık sık dolar. Yedek dosyasına eklenmez.</div>
+      <div class="row" style="margin-top:8px"><input id="gbKey" value="${esc(s.gbKey || '')}" placeholder="AIza…" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn" onclick="saveGbKey()">Kaydet</button></div>
+      <div id="gbTest" class="muted" style="margin-top:6px">${s.gbKey ? 'Anahtar kayıtlı.' : 'Anahtar girilmedi.'}</div></div>
+
     <div class="card"><div class="h2">Başka bir telefona</div><div class="muted">Eşine ya da bir arkadaşına uygulamanın linkini gönder. Kendi telefonunda ayrı bir kütüphane olarak açılır. Senin listenle başlasın istersen <b>Yedek al</b> ile oluşan dosyayı da gönder; o da Ayarlar → <b>Yedekten yükle</b> ile açar.</div>
       <div class="btns"><button class="btn sec" onclick="shareApp()">🔗 Uygulama linkini paylaş</button></div></div>
 
@@ -560,6 +564,7 @@ async function searchTitle(q) {
   let res = [];
   try { res = await googleBooks(q); } catch (e) { }
   if (!res.length) { try { res = await openLibrarySearch(q); } catch (e) { toast('Arama yapılamadı, internet bağlantısını kontrol et'); } }
+  if (!res.length && S.ocrMode && S.ocrBest && S.ocrBest !== q) { try { res = await googleBooks(S.ocrBest); } catch (e) { } }
   loading(false);
   S._res = res;
   const manual = `<button class="btn ghost full" style="margin-top:4px" onclick="ocrManual()">Listede yok, elle gir</button>`;
@@ -576,7 +581,8 @@ function pickResult(i) {
 }
 function ocrManual() { if (S.ocrMode && S.ocrEdit) bookForm(S.ocrEdit, ocrExtra()); else bookForm(null, Object.assign({ title: S._q }, ocrExtra())); }
 async function googleBooks(q) {
-  const r = await fetch('https://www.googleapis.com/books/v1/volumes?maxResults=12&q=' + encodeURIComponent(q));
+  const key = S.data.settings.gbKey ? '&key=' + encodeURIComponent(S.data.settings.gbKey) : '';
+  const r = await fetch('https://www.googleapis.com/books/v1/volumes?maxResults=20&q=' + encodeURIComponent(q) + key);
   if (!r.ok) throw new Error('Google Books ' + r.status);
   const j = await r.json();
   return (j.items || []).map(it => {
@@ -693,6 +699,7 @@ function onCoverPicked(e) {
 function isbnNotFound(isbn) {
   modal('İnternette bulunamadı', `<div class="muted"><b>${esc(isbn)}</b> numaralı kitabı bulamadım. Kapağın fotoğrafını çek; üzerindeki adı okuyup kitabı adıyla arayayım.</div>
     <div class="btns"><button class="btn" onclick="closeModal();startCoverOcr('${esc(isbn)}')">📷 Kapağı çek</button></div>
+    ${webLinks(isbn)}
     <div class="btns"><button class="btn ghost" onclick="bookForm(null,{isbn:'${esc(isbn)}'})">Elle gir</button></div>`);
 }
 function startCoverOcr(isbn, editId) {
@@ -714,49 +721,91 @@ async function ocrWorker() {
   if (!OCR_WORKER) OCR_WORKER = await Tesseract.createWorker(['tur', 'eng'], 1, { logger: m => OCR_PROGRESS(m) });
   return OCR_WORKER;
 }
-function cleanOcr(t) { return String(t || '').replace(/[|_~=<>{}\[\]\\*#@^`"“”«»]+/g, ' ').replace(/\s+/g, ' ').trim(); }
-function ocrCandidates(data) {
-  const seen = new Set();
-  return (data.lines || []).map(l => ({ t: cleanOcr(l.text), h: l.bbox ? l.bbox.y1 - l.bbox.y0 : 0, y: l.bbox ? l.bbox.y0 : 0, c: l.confidence }))
-    .filter(l => l.t.length >= 2 && l.c > 35 && /[A-Za-zÇĞİÖŞÜçğıöşü]{2}/.test(l.t))
-    .sort((a, b) => b.h - a.h)
-    .filter(l => { const k = trLower(l.t); if (seen.has(k)) return false; seen.add(k); return true; })
-    .slice(0, 10);
+function cleanWord(t) { return String(t || '').replace(/^[^A-Za-zÇĞİÖŞÜçğıöşâîû0-9]+|[^A-Za-zÇĞİÖŞÜçğıöşâîû0-9'’.!?]+$/g, '').trim(); }
+/** Görüntüyü iki şekilde hazırlar: kontrastı açılmış gri ve renkli yazıyı koyulaştıran siyah-beyaz */
+async function ocrImages(dataUrl) {
+  const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = dataUrl; });
+  const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+  const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0);
+  const id = g.getImageData(0, 0, c.width, c.height), px = id.data, n = px.length / 4;
+  const gray = new Uint8ClampedArray(n), mn = new Uint8ClampedArray(n), hist = new Array(256).fill(0);
+  for (let i = 0, j = 0; j < n; i += 4, j++) { gray[j] = (px[i] * 77 + px[i + 1] * 150 + px[i + 2] * 29) >> 8; mn[j] = Math.min(px[i], px[i + 1], px[i + 2]); hist[gray[j]]++; }
+  let lo = 0, hi = 255, acc = 0; const cut = n * 0.02;
+  while (lo < 255 && (acc += hist[lo]) < cut) lo++; acc = 0; while (hi > 0 && (acc += hist[hi]) < cut) hi--;
+  const sc = 255 / Math.max(1, hi - lo);
+  const out = (fn) => { const d = g.createImageData(c.width, c.height); for (let j = 0, i = 0; j < n; j++, i += 4) { const v = fn(j); d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 255; } g.putImageData(d, 0, 0); return c.toDataURL('image/png'); };
+  return [out(j => Math.max(0, Math.min(255, (gray[j] - lo) * sc))), out(j => mn[j] > 140 ? 255 : 0)];
+}
+function ocrWords(results) {
+  const all = [];
+  results.forEach(data => (data.words || []).forEach(w => {
+    const t = cleanWord(w.text);
+    if (w.confidence > 55 && t.length >= 3 && /[A-Za-zÇĞİÖŞÜçğıöş]{3}/.test(t)) all.push({ t, c: w.confidence, h: w.bbox.y1 - w.bbox.y0, y: w.bbox.y0, x: w.bbox.x0 });
+  }));
+  all.sort((a, b) => b.t.length - a.t.length || b.c - a.c);
+  const kept = [];
+  all.forEach(w => { const k = trLower(w.t); if (!kept.some(o => trLower(o.t).includes(k))) kept.push(w); });
+  return kept.sort((a, b) => a.y - b.y || a.x - b.x).slice(0, 14);
 }
 async function onOcrPicked(e) {
   const f = e.target.files[0]; e.target.value = '';
   if (!f) return;
-  modal('Kapak okunuyor', `<div class="row"><div id="ocrPrev" style="width:84px;flex:none"></div><div class="grow"><div id="ocrStatus"><b>Hazırlanıyor…</b></div><div class="muted" style="margin-top:6px">İlk seferde okuma modülü indirildiği için 10–20 saniye sürebilir; sonrakiler daha hızlı.</div></div></div>`);
+  modal('Kapak okunuyor', `<div class="row"><div id="ocrPrev" style="width:84px;flex:none"></div><div class="grow"><div id="ocrStatus"><b>Hazırlanıyor…</b></div><div class="muted" style="margin-top:6px">İlk seferde okuma modülü indirildiği için biraz sürebilir; sonrakiler daha hızlı.</div></div></div>`);
   let big;
-  try { S.ocrCover = await resizeToDataUrl(f, 420); big = await resizeToDataUrl(f, 1400); } catch (err) { toast('Fotoğraf okunamadı'); closeModal(); return; }
+  try { S.ocrCover = await resizeToDataUrl(f, 420); big = await resizeToDataUrl(f, 1300); } catch (err) { toast('Fotoğraf okunamadı'); closeModal(); return; }
   $('ocrPrev').innerHTML = `<img class="cover" src="${S.ocrCover}" alt="">`;
   const st = t => { const el = $('ocrStatus'); if (el) el.innerHTML = `<b>${t}</b>`; };
-  OCR_PROGRESS = m => { if (m.status === 'recognizing text') st('Yazılar okunuyor… %' + Math.round(m.progress * 100)); else if (/traineddata/.test(m.status)) st('Dil verisi indiriliyor…'); };
-  let cands = [];
-  try { const w = await ocrWorker(); const { data } = await w.recognize(big); cands = ocrCandidates(data); }
-  catch (err) { toast('Kapak okunamadı: ' + (err.message || err)); }
-  showOcrResults(cands);
+  let pass = 1;
+  OCR_PROGRESS = m => { if (m.status === 'recognizing text') st(`Yazılar okunuyor (${pass}/2)… %` + Math.round(m.progress * 100)); else if (/traineddata/.test(m.status)) st('Dil verisi indiriliyor…'); };
+  let words = [];
+  try {
+    const w = await ocrWorker();
+    await w.setParameters({ tessedit_pageseg_mode: '11' });
+    const imgs = await ocrImages(big), res = [];
+    for (const im of imgs) { res.push((await w.recognize(im)).data); pass++; }
+    words = ocrWords(res);
+  } catch (err) { toast('Kapak okunamadı: ' + (err.message || err)); }
+  showOcrResults(words);
 }
-function showOcrResults(cands) {
-  S.ocrLines = cands.map(c => c.t);
-  // ilk seçim: en büyük yazı + ona yakın boyuttaki satırlar (başlık iki satır olabilir), yukarıdan aşağı sırayla
-  const top = cands[0] ? cands[0].h : 0;
-  S.ocrSel = cands.map((c, i) => ({ c, i })).filter(x => x.c.h >= top * 0.75).slice(0, 3).sort((a, b) => a.c.y - b.c.y).map(x => x.i);
+function webLinks(q) {
+  const e = encodeURIComponent(q);
+  return `<div class="btns"><a class="btn ghost sm" target="_blank" rel="noopener" href="https://www.google.com/search?q=${e}+kitap">🔎 Google'da ara</a><a class="btn ghost sm" target="_blank" rel="noopener" href="https://www.kitapyurdu.com/index.php?route=product/search&filter_name=${e}">📚 Kitapyurdu'da ara</a></div>`;
+}
+function showOcrResults(words) {
+  S.ocrLines = words.map(w => w.t);
+  S.ocrSel = words.map((w, i) => ({ w, i })).filter(x => x.w.c >= 85).slice(0, 5).map(x => x.i);
+  if (!S.ocrSel.length) S.ocrSel = words.slice(0, 3).map((w, i) => i);
+  const q = S.ocrSel.map(i => S.ocrLines[i]).join(' ');
+  S.ocrBest = words.filter(w => w.t.length >= 4).sort((a, b) => b.c - a.c).slice(0, 2).sort((a, b) => a.y - b.y || a.x - b.x).map(w => w.t).join(' ');
   modal('Kapaktan tanı', `<div class="row" style="align-items:flex-start"><div style="width:64px;flex:none"><img class="cover" src="${S.ocrCover}" alt=""></div>
-      <div class="grow muted">${cands.length ? 'Kapakta bunları okudum. Kitabın <b>adına</b> (ve istersen yazarına) dokun, sonuçlardan doğru olanı seç.' : 'Kapaktaki yazıyı okuyamadım. Kitabın adını yazıp arayabilirsin.'}</div></div>
-    <div class="seg" id="ocrChips" style="margin-top:10px">${S.ocrLines.map((t, i) => `<button type="button" class="chip ${S.ocrSel.includes(i) ? 'on' : ''}" onclick="toggleOcr(${i})">${esc(t)}</button>`).join('')}</div>
-    <label>Aranacak</label><input id="ocrQ" type="search" value="${esc(S.ocrSel.map(i => S.ocrLines[i]).join(' '))}" onkeydown="if(event.key==='Enter')searchTitle($('ocrQ').value)">
+      <div class="grow muted">${words.length ? 'Kapakta okuduğum kelimeler. Yanlış olanları kapat, eksikse kutuya yaz; sonuçlardan doğru kitabı seç.' : 'Kapaktaki yazıyı okuyamadım. Kitabın adını yazıp arayabilirsin.'}</div></div>
+    <div class="seg" id="ocrChips" style="margin-top:10px">${S.ocrLines.map((t, i) => `<button type="button" class="chip sm ${S.ocrSel.includes(i) ? 'on' : ''}" onclick="toggleOcr(${i})">${esc(t)}</button>`).join('')}</div>
+    <label>Aranacak</label><input id="ocrQ" type="search" value="${esc(q)}" oninput="$('ocrLinks').innerHTML=webLinks(this.value)" onkeydown="if(event.key==='Enter')searchTitle($('ocrQ').value)">
     <div class="btns"><button class="btn" onclick="searchTitle($('ocrQ').value)">Ara</button></div>
+    <div id="ocrLinks">${webLinks(q)}</div>
     <div id="results" style="margin-top:12px"></div>`);
   S.ocrMode = true;
-  if (S.ocrSel.length) searchTitle($('ocrQ').value);
+  if (q) searchTitle(q);
   else setTimeout(() => $('ocrQ') && $('ocrQ').focus(), 120);
 }
 function toggleOcr(i) {
-  S.ocrSel = S.ocrSel.includes(i) ? S.ocrSel.filter(x => x !== i) : S.ocrSel.concat(i);
+  S.ocrSel = S.ocrSel.includes(i) ? S.ocrSel.filter(x => x !== i) : S.ocrSel.concat(i).sort((a, b) => a - b);
   [...$('ocrChips').children].forEach((c, k) => c.classList.toggle('on', S.ocrSel.includes(k)));
   $('ocrQ').value = S.ocrSel.map(k => S.ocrLines[k]).join(' ');
+  $('ocrLinks').innerHTML = webLinks($('ocrQ').value);
   clearTimeout(toggleOcr.t); toggleOcr.t = setTimeout(() => { if ($('ocrQ').value.trim()) searchTitle($('ocrQ').value); }, 700);
+}
+async function saveGbKey() {
+  const k = $('gbKey').value.trim();
+  S.data.settings.gbKey = k; await DB.put('state', 'main', S.data);
+  const out = $('gbTest');
+  if (!k) { out.textContent = 'Anahtar silindi.'; return; }
+  out.textContent = 'Deneniyor…';
+  try {
+    const r = await fetch('https://www.googleapis.com/books/v1/volumes?maxResults=1&q=isbn:9789750719387&key=' + encodeURIComponent(k));
+    const j = await r.json();
+    out.innerHTML = r.ok ? '<b style="color:var(--done)">✓ Anahtar çalışıyor.</b>' : '<b style="color:var(--danger)">Çalışmadı:</b> ' + esc((j.error && j.error.message) || r.status);
+  } catch (e) { out.textContent = 'Denenemedi (internet?)'; }
 }
 
 /* ======================= barkod okuma ======================= */
@@ -867,7 +916,7 @@ async function saveFile(blob, name) {
   return true;
 }
 async function backup() {
-  const payload = { app: 'ev-kutuphanesi', exported: new Date().toISOString(), data: S.data, covers: S.covers };
+  const payload = { app: 'ev-kutuphanesi', exported: new Date().toISOString(), data: Object.assign({}, S.data, { settings: Object.assign({}, S.data.settings, { gbKey: '' }) }), covers: S.covers };
   const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
   const ok = await saveFile(blob, `kutuphane-yedek-${today()}.json`);
   if (ok) { S.data.settings.lastBackup = today(); S.data.settings.changes = 0; await DB.put('state', 'main', S.data); render(); toast('Yedek hazır ✓'); }
@@ -879,7 +928,9 @@ async function onRestorePicked(e) {
   try { p = JSON.parse(await f.text()); } catch (err) { toast('Dosya okunamadı'); return; }
   if (!p || p.app !== 'ev-kutuphanesi' || !p.data || !Array.isArray(p.data.books)) { toast('Bu bir Ev Kütüphanesi yedeği değil'); return; }
   if (!confirm(`Yedekte ${p.data.books.length} kitap var (${(p.exported || '').slice(0, 10)}).\nTelefondaki mevcut veriler bununla DEĞİŞTİRİLECEK. Devam edilsin mi?`)) return;
+  const keepKey = S.data.settings.gbKey || '';
   S.data = p.data; migrate(); S.covers = p.covers || {};
+  if (!S.data.settings.gbKey) S.data.settings.gbKey = keepKey;
   S.data.settings.lastBackup = S.data.settings.lastBackup || today(); S.data.settings.changes = 0;
   await DB.put('state', 'main', S.data); await DB.clear('covers');
   for (const [k, v] of Object.entries(S.covers)) await DB.put('covers', k, v);
